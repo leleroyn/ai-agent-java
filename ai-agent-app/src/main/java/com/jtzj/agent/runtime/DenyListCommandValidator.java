@@ -17,7 +17,8 @@ import org.slf4j.LoggerFactory;
  * <p>为什么不直接用框架白名单：{@code UnixCommandValidator} 在白名单非空时，会把任何含
  * {@code & && || | ; 换行} 的命令一律拒掉（它只比对整条命令的第一个 token，判不到分段），
  * 混合任务里「跑一条命令再 grep 结果」这类用法就全废了。所以白名单非空时改由本类自己判：
- * 按 {@code ; | & 换行} 拆段，<b>每段</b>的首个 token 都必须在白名单内，管道与组合命令照常可用。
+ * 按 {@code ; | & 换行} 拆段（<b>引号与转义内的分隔符不算</b>，见 {@link #segments}），
+ * <b>每段</b>的首个 token 都必须在白名单内，管道与组合命令照常可用。
  *
  * <p>黑名单先判，白名单后判，两条规则都按段取首个 token：去引号、转小写。黑名单条目允许两种写法：
  * <ul>
@@ -42,9 +43,6 @@ import org.slf4j.LoggerFactory;
 public class DenyListCommandValidator implements CommandValidator {
 
     private static final Logger log = LoggerFactory.getLogger(DenyListCommandValidator.class);
-
-    /** 段分隔符：单字符类同时覆盖 {@code &&}、{@code ||}（拆出空段，忽略即可）。 */
-    private static final String SEGMENT_SPLIT = "[;&|\\n]";
 
     /** 与框架 {@code extractExecutable} 保持一致：这些后缀不属于可执行名的一部分。 */
     private static final List<String> SCRIPT_EXTENSIONS =
@@ -155,12 +153,59 @@ public class DenyListCommandValidator implements CommandValidator {
     /** 整条命令按段取首个 token（保留路径，去引号）。 */
     private static List<String> executableTokens(String command) {
         List<String> out = new ArrayList<>();
-        for (String segment : command.split(SEGMENT_SPLIT)) {
+        for (String segment : segments(command)) {
             String token = firstToken(segment);
             if (!token.isEmpty()) {
                 out.add(token);
             }
         }
+        return out;
+    }
+
+    /**
+     * 按 {@code ; | & 换行} 拆段，但<b>引号与转义内的分隔符不算分隔符</b>——与框架
+     * {@code UnixCommandValidator} 的「ignores separators within quotes or after escape」同一条语义。
+     *
+     * <p>为什么不能用 {@code split("[;&|\\n]")} 裸拆：模型最常见的写法是
+     * {@code python3 -c "import requests; print(requests.post('http://h/getNextWorkDay', …))"}，
+     * {@code -c} 的双引号里带分号。裸拆分会把
+     * {@code print(requests.post('http://h/getNextWorkDay',} 当成第二段的命令名，去路径取 basename
+     * 得到 {@code getNextWorkDay'}，白名单永远判不过（2026-11-27 线上实测：模型为同一条命令连拒十次，
+     * 最后回答「由于安全限制，我无法通过 shell 命令执行 Python 代码来发送 HTTP 请求」）。
+     *
+     * <p>规则：单引号内全部字面（POSIX：单引号内没有转义）；双引号内只有 {@code \"} 与 {@code \\}
+     * 是转义，其余字面；引号外 {@code \} 转义下一个字符。引号未闭合时剩余部分按字面处理，即不再拆段。
+     * 连续分隔符（{@code &&}、{@code ||}）拆出空段，由调用方忽略。
+     */
+    private static List<String> segments(String command) {
+        List<String> out = new ArrayList<>();
+        StringBuilder segment = new StringBuilder(command.length());
+        char quote = 0;
+        for (int i = 0; i < command.length(); i++) {
+            char c = command.charAt(i);
+            if (quote != 0) {
+                segment.append(c);
+                if (c == quote) {
+                    quote = 0;
+                } else if (c == '\\' && quote == '"' && i + 1 < command.length()) {
+                    // 双引号内的 \" 与 \\：连转义符一起吃掉，否则 \" 会被当成闭合引号。
+                    segment.append(command.charAt(++i));
+                }
+                continue;
+            }
+            if (c == '\'' || c == '"') {
+                quote = c;
+                segment.append(c);
+            } else if (c == '\\' && i + 1 < command.length()) {
+                segment.append(c).append(command.charAt(++i));
+            } else if (c == ';' || c == '|' || c == '&' || c == '\n') {
+                out.add(segment.toString());
+                segment.setLength(0);
+            } else {
+                segment.append(c);
+            }
+        }
+        out.add(segment.toString());
         return out;
     }
 

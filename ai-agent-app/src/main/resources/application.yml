@@ -249,6 +249,8 @@ agent:
     # scan leaves tens of MB on disk forever.
     delete-workspace-on-finish: ${AGENT_DELETE_WORKSPACE_ON_FINISH:false}
     # Shell allowlist, checked PER SEGMENT (split on ; | & newline), so pipes still work.
+    # Separators inside quotes (single / double) or after a backslash do NOT split, so
+    # `python3 -c "import x; print(1)"` is ONE segment whose executable is python3.
     # Empty = no allowlist, every executable may run (subject to permission mode).
     # AGENT_SHELL_ALLOWED=ips is the "shell must not read local files" setting: only the bundled
     # ips CLI runs, cat/grep/head/python are all rejected. File tools are a separate switch
