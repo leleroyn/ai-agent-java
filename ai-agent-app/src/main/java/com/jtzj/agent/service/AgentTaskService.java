@@ -158,6 +158,22 @@ public class AgentTaskService {
     }
 
     /**
+     * Validate a task payload without enqueueing it. Schedule creation calls this so an invalid
+     * snapshot is rejected up front rather than discovered at fire time.
+     */
+    public void validateRequest(AgentTaskRequest request) {
+        validate(request);
+        skillRepositoryFactory.validateSelection(request.skills());
+        String modelName = (request.model() == null || request.model().isBlank())
+                ? props.getDefaultModel() : request.model().trim();
+        try {
+            props.resolveModel(modelName);
+        } catch (IllegalArgumentException e) {
+            throw invalid("invalid 'model': " + e.getMessage());
+        }
+    }
+
+    /**
      * Cancel a queued or running task.
      *
      * <p>If a thread in this process is running it, that thread is interrupted so the work

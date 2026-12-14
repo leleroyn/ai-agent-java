@@ -285,6 +285,36 @@ agent:
     # the model to load them). This caps how much of the context they may take.
     max-inline-chars: ${AGENT_SKILLS_MAX_INLINE_CHARS:12000}
 
+  # 定时任务：agent_schedule 表存触发规则 + 完整任务快照；到点由扫描器调用 submit 进普通队列。
+  # 执行/租约/重试/回调全部复用普通任务链路，sync 被强制关闭（无人在线等结果）。
+  schedule:
+    enabled: ${AGENT_SCHEDULE_ENABLED:true}
+    # 扫描 due 行的间隔（毫秒）。默认 1 秒，到点精度就是这个量级。
+    scan-interval-ms: ${AGENT_SCHEDULE_SCAN_MS:1000}
+    # 触发时刻比 now 早超过这个秒数视为「停机错过」：once 标 skipped，cron 直接算下一次。
+    # 默认直接跳过、不补跑；改大就等于放宽「刚开机时晚几秒到达」的容忍窗口。
+    miss-grace-seconds: ${AGENT_SCHEDULE_GRACE:60}
+    # 请求未指定 timezone 时用的 IANA 时区；cron 是日历语义，必须落在明确时区上。
+    default-timezone: ${AGENT_SCHEDULE_TIMEZONE:Asia/Shanghai}
+    # 扫描器崩在 firing 状态后，多少秒可被 reaper 回退成 active（重提交幂等，安全）。
+    stale-firing-seconds: ${AGENT_SCHEDULE_STALE_SECONDS:300}
+    # 单次扫描最多认领多少行，避免一笔持太多行锁。
+    batch-size: ${AGENT_SCHEDULE_BATCH:50}
+
+  # MCP 服务器接入（通用，不绑定具体业务）：一个命名条目 = 一台 Streamable HTTP 型 MCP 服务器，
+  # 连上后它暴露的工具自动进 agent 工具集。要接几台就加几个条目（toolbox / github …）。
+  # url 留空 = 该条目不接入；enabled=false 全局关闭。默认全空 = 行为与接入 MCP 前完全一致。
+  # 新增一台：复制下面 toolbox 块改名，并加三个对应环境变量即可（命名 Map，与 agent.models 同构）。
+  mcp:
+    enabled: ${AGENT_MCP_ENABLED:true}
+    clients:
+      # 示例：203 上的 mcp-toolbox（Google MCP Toolbox）。连哪个 toolset 由 url 路径决定，
+      # 端点本身决定它带哪些工具（如 /mcp/readonly_set 只读、/mcp/full_set 全集）。默认 url 空 = 不接入。
+      toolbox:
+        url: ${AGENT_MCP_TOOLBOX_URL:}
+        enabled: ${AGENT_MCP_TOOLBOX_ENABLED:true}
+        timeout-seconds: ${AGENT_MCP_TOOLBOX_TIMEOUT:30}
+
   # 工具调用链：一趟任务里 agent 按顺序调了哪些工具、参数是什么、每次多久、成功还是失败。
   # 一条调用一行落 agent_tool_call（agent_task 的一对多子表），GET /task/{id} 的 tools 字段返回，
   # 回调 payload 同源。只记调用事实，不记返回值——OCR 全文几万字符不进库，结果在 result_json/result_text。

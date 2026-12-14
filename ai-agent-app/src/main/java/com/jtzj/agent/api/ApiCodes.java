@@ -32,6 +32,15 @@ public final class ApiCodes {
     /** Rejected because too many tasks are already queued. */
     public static final int QUEUE_LIMITED = 3001;
 
+    /** No schedule with that id. */
+    public static final int SCHEDULE_NOT_FOUND = 2003;
+
+    /** Schedule is already terminal and cannot be cancelled. */
+    public static final int SCHEDULE_NOT_CANCELABLE = 2004;
+
+    /** Schedule is not {@code active}, so it cannot be edited (e.g. it is firing right now). */
+    public static final int SCHEDULE_NOT_EDITABLE = 2005;
+
     /** Unhandled server fault. */
     public static final int INTERNAL_ERROR = 9999;
 

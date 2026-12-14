@@ -67,3 +67,50 @@ CREATE TABLE IF NOT EXISTS agent_tool_call (
     KEY idx_created_at (created_at)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_general_ci
   COMMENT = 'agent 工具调用链：一条调用一行，agent_task 的一对多子表。纯观测，不参与任务状态机';
+
+-- 定时任务定义：触发规则 + 完整任务请求快照。到点由 ScheduleScanner 提交普通 agent_task，
+-- 执行/租约/重试/回调全部复用现有链路（migration-009 同款）。
+CREATE TABLE IF NOT EXISTS agent_schedule (
+    schedule_id     VARCHAR(64)  NOT NULL COMMENT '幂等键，daemon 会据此派生确定性的 agent taskId',
+    status          VARCHAR(16)  NOT NULL COMMENT 'active|firing|fired|skipped|ended|cancelled',
+    trigger_type    VARCHAR(8)   NOT NULL COMMENT 'once|cron',
+    description     VARCHAR(256) NULL COMMENT '人类可读的任务说明，仅用于列表展示，不参与触发与提交',
+
+    fire_at         DATETIME(3)  NULL     COMMENT 'once: 触发时刻（墙钟，按 timezone 解释）',
+    cron_expr       VARCHAR(128) NULL     COMMENT 'cron: Spring 6 位表达式 sec min hour day month weekday',
+    timezone        VARCHAR(64)  NULL     COMMENT 'IANA 时区，缺省取 agent.schedule.default-timezone',
+    next_fire_at    DATETIME(3)  NOT NULL COMMENT '扫描依据：两种触发类型统一按这一列比较',
+
+    request_json    MEDIUMTEXT   NOT NULL COMMENT '完整 AgentTaskRequest 快照（HTTP 侧 Jackson 3 文本）',
+
+    last_task_id    VARCHAR(64)  NULL     COMMENT '最近一次触发提交出的 agent taskId',
+    last_fired_at   DATETIME(3)  NULL     COMMENT '最近一次成功提交时刻（墙钟）',
+    fire_count      INT          NOT NULL DEFAULT 0 COMMENT '成功提交次数',
+    error_message   VARCHAR(512) NULL     COMMENT '扫描提交失败原因（如最终仍队列满）',
+
+    created_at      DATETIME(3)  NOT NULL,
+    updated_at      DATETIME(3)  NOT NULL,
+
+    PRIMARY KEY (schedule_id),
+    KEY idx_due (status, next_fire_at)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_general_ci
+  COMMENT = '定时任务定义：到点提交普通 agent task，执行链路复用 agent_task';
+
+-- 定时任务触发历史：一次计划触发一行（同一 schedule_id + due_at 用 upsert 累计 attempts）。
+-- 任务执行结果不冗余存储，查询时 LEFT JOIN agent_task 实时带出最终状态（migration-010 同款）。
+CREATE TABLE IF NOT EXISTS agent_schedule_fire (
+    id           BIGINT       NOT NULL AUTO_INCREMENT,
+    schedule_id  VARCHAR(64)  NOT NULL COMMENT 'agent_schedule.schedule_id',
+    due_at       DATETIME(3)  NOT NULL COMMENT '计划触发时刻（墙钟）；与 schedule_id 共同派生 taskId',
+    task_id      VARCHAR(64)  NULL     COMMENT '成功提交产生的 agent taskId；跳过/延迟时为 NULL',
+    outcome      VARCHAR(16)  NOT NULL COMMENT 'fired|skipped|ended|deferred|failed，取最后一次结论',
+    attempts     INT          NOT NULL DEFAULT 1 COMMENT '同一计划时刻被扫描器尝试的次数',
+    reason       VARCHAR(512) NULL     COMMENT '跳过/延迟/失败原因',
+    created_at   DATETIME(3)  NOT NULL COMMENT '首次尝试时刻',
+    updated_at   DATETIME(3)  NOT NULL COMMENT '最后一次结论时刻',
+
+    PRIMARY KEY (id),
+    UNIQUE KEY uk_schedule_due (schedule_id, due_at),
+    KEY idx_updated_at (updated_at)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_general_ci
+  COMMENT = '定时任务触发历史：一次计划触发一行，任务结果实时 JOIN agent_task';

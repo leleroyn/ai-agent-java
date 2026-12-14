@@ -7,6 +7,7 @@ import com.jtzj.agent.core.model.AgentTaskRequest;
 import com.jtzj.agent.core.model.TaskRecord;
 import com.jtzj.agent.core.model.TaskStatusView;
 import com.jtzj.agent.service.AgentTaskService;
+import com.jtzj.agent.service.ScheduleService;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.validation.Valid;
 import org.springframework.web.bind.annotation.DeleteMapping;
@@ -48,13 +49,18 @@ public class AgentController {
     private final AgentProperties props;
     private final ObjectMapper mapper;
     private final ToolkitFactory toolkitFactory;
+    private final ScheduleService scheduleService;
+    private final com.jtzj.agent.runtime.McpClientRegistry mcpRegistry;
 
     public AgentController(AgentTaskService service, AgentProperties props, ObjectMapper mapper,
-                           ToolkitFactory toolkitFactory) {
+                           ToolkitFactory toolkitFactory, ScheduleService scheduleService,
+                           com.jtzj.agent.runtime.McpClientRegistry mcpRegistry) {
         this.service = service;
         this.props = props;
         this.mapper = mapper;
         this.toolkitFactory = toolkitFactory;
+        this.scheduleService = scheduleService;
+        this.mcpRegistry = mcpRegistry;
     }
 
     /**
@@ -164,6 +170,10 @@ public class AgentController {
                 Map.entry("workerId", service.workerId()),
                 Map.entry("model", defaultModel),
                 Map.entry("permissionMode", props.getRunner().getPermissionMode()),
-                Map.entry("structuredMaxTokens", structuredMaxTokens)));
+                Map.entry("structuredMaxTokens", structuredMaxTokens),
+                Map.entry("scheduleEnabled", props.getSchedule().isEnabled()),
+                Map.entry("scheduledActive", scheduleService.activeCount()),
+                // 已接入的 MCP 服务器名（空数组=未接 MCP）。连接是共享的、启动时建，宕机不影响本服务存活。
+                Map.entry("mcpClients", mcpRegistry.names())));
     }
 }

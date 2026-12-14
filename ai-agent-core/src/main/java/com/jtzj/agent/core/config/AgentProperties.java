@@ -27,6 +27,8 @@ public class AgentProperties {
     private final Skills skills = new Skills();
     private final Limits limits = new Limits();
     private final Trace trace = new Trace();
+    private final Schedule schedule = new Schedule();
+    private final Mcp mcp = new Mcp();
 
     /**
      * 纯文本子调用（{@code extract_document_fields} / {@code understand_document} 的文本分支）
@@ -111,6 +113,14 @@ public class AgentProperties {
 
     public Trace getTrace() {
         return trace;
+    }
+
+    public Schedule getSchedule() {
+        return schedule;
+    }
+
+    public Mcp getMcp() {
+        return mcp;
     }
 
     /**
@@ -1132,6 +1142,157 @@ public class AgentProperties {
 
         public void setAppId(String appId) {
             this.appId = appId;
+        }
+    }
+
+    /**
+     * Scheduled task dispatcher. A single daemon thread scans {@code agent_schedule} for due rows
+     * and submits their stored task payloads through the normal queue path, so execution, lease,
+     * retry and callback are all shared with ad-hoc tasks.
+     */
+    public static class Schedule {
+        /** Master switch. false = no scanner thread; existing rows stay untouched. */
+        private boolean enabled = true;
+        /** How often the scanner looks for due rows, in milliseconds. */
+        private int scanIntervalMs = 1000;
+        /**
+         * A due row older than this many seconds is treated as missed (service was down): ONCE is
+         * marked skipped, CRON rolls forward to its next future occurrence. No catch-up burst.
+         */
+        private int missGraceSeconds = 60;
+        /** IANA zone used when the request omits {@code timezone}. */
+        private String defaultTimezone = "Asia/Shanghai";
+        /**
+         * A {@code firing} row whose scanner died is reclaimed after this many seconds. Safe
+         * because re-submission is idempotent (deterministic taskId).
+         */
+        private int staleFiringSeconds = 300;
+        /** Max due rows claimed per scan tick; keeps one tick from holding many row locks. */
+        private int batchSize = 50;
+
+        public boolean isEnabled() {
+            return enabled;
+        }
+
+        public void setEnabled(boolean enabled) {
+            this.enabled = enabled;
+        }
+
+        public int getScanIntervalMs() {
+            return scanIntervalMs;
+        }
+
+        public void setScanIntervalMs(int scanIntervalMs) {
+            this.scanIntervalMs = scanIntervalMs;
+        }
+
+        public int getMissGraceSeconds() {
+            return missGraceSeconds;
+        }
+
+        public void setMissGraceSeconds(int missGraceSeconds) {
+            this.missGraceSeconds = missGraceSeconds;
+        }
+
+        public String getDefaultTimezone() {
+            return defaultTimezone;
+        }
+
+        public void setDefaultTimezone(String defaultTimezone) {
+            this.defaultTimezone = defaultTimezone;
+        }
+
+        public int getStaleFiringSeconds() {
+            return staleFiringSeconds;
+        }
+
+        public void setStaleFiringSeconds(int staleFiringSeconds) {
+            this.staleFiringSeconds = staleFiringSeconds;
+        }
+
+        public int getBatchSize() {
+            return batchSize;
+        }
+
+        public void setBatchSize(int batchSize) {
+            this.batchSize = batchSize;
+        }
+    }
+
+    /**
+     * MCP（Model Context Protocol）服务器接入配置，结构与 {@link #models} 同构：一个命名的
+     * {@code Map<String, McpClient>}，每个条目一个独立的 MCP 服务器，彼此无共享属性。
+     *
+     * <p><b>通用、不绑定具体业务</b>：这里只描述「怎么连一个 MCP 服务器」，连上来后它暴露的
+     * 工具会自动进 agent 的工具集。要接几台就配几个条目（如 {@code toolbox}、{@code github}），
+     * 每个条目独立开关。默认空 Map = 不接任何 MCP，行为与接入前完全一致。
+     */
+    public static class Mcp {
+        /** 总开关。false = 一个客户端都不建连，即使 {@link #clients} 有条目。 */
+        private boolean enabled = true;
+        /** 命名的 MCP 服务器集合；key 是逻辑名，进工具名前缀与日志。 */
+        private final Map<String, McpClient> clients = new LinkedHashMap<>();
+
+        public boolean isEnabled() {
+            return enabled;
+        }
+
+        public void setEnabled(boolean enabled) {
+            this.enabled = enabled;
+        }
+
+        public Map<String, McpClient> getClients() {
+            return clients;
+        }
+    }
+
+    /**
+     * 一个 MCP 服务器连接。传输只支持 Streamable HTTP（本项目部署形态下 MCP 服务器都是
+     * 独立进程/容器，如 203 上的 mcp-toolbox），不做 stdio。
+     */
+    public static class McpClient {
+        /**
+         * Streamable HTTP 端点（如 {@code http://192.168.2.203:5000/mcp/readonly_set}）。
+         * 留空 = 本条目不建连（占位开关），其它条目不受影响。
+         */
+        private String url = "";
+        /** 单条目开关；默认开启，置 false 时即使有 url 也跳过。 */
+        private boolean enabled = true;
+        /** 连接与调用超时（秒）。建连在启动时一次，调用超时由框架在每次工具调用上施加。 */
+        private int timeoutSeconds = 30;
+        /** 附加请求头（如鉴权 token）；一般用不到，Streamable HTTP 端点多无鉴权。 */
+        private Map<String, String> headers = new LinkedHashMap<>();
+
+        public String getUrl() {
+            return url;
+        }
+
+        public void setUrl(String url) {
+            this.url = url;
+        }
+
+        public boolean isEnabled() {
+            return enabled;
+        }
+
+        public void setEnabled(boolean enabled) {
+            this.enabled = enabled;
+        }
+
+        public int getTimeoutSeconds() {
+            return timeoutSeconds;
+        }
+
+        public void setTimeoutSeconds(int timeoutSeconds) {
+            this.timeoutSeconds = Math.max(1, timeoutSeconds);
+        }
+
+        public Map<String, String> getHeaders() {
+            return headers;
+        }
+
+        public void setHeaders(Map<String, String> headers) {
+            this.headers = headers == null ? new LinkedHashMap<>() : headers;
         }
     }
 }

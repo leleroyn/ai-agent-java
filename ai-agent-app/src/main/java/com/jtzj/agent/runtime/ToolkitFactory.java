@@ -9,6 +9,7 @@ import com.jtzj.agent.core.spi.ToolContext;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.agentscope.core.model.ToolSchema;
 import io.agentscope.core.tool.Toolkit;
+import io.agentscope.core.tool.mcp.McpClientWrapper;
 import io.agentscope.core.tool.builtin.TodoTools;
 import io.agentscope.core.tool.coding.ShellCommandTool;
 import io.agentscope.core.tool.file.ReadFileTool;
@@ -61,6 +62,7 @@ public class ToolkitFactory {
     private final Environment env;
     private final org.springframework.context.ApplicationContext context;
     private final List<AgentToolProvider> providers;
+    private final McpClientRegistry mcpRegistry;
 
     public ToolkitFactory(AgentProperties props,
                           VisionClient visionClient,
@@ -69,7 +71,8 @@ public class ToolkitFactory {
                           @Qualifier("agentScopeObjectMapper") ObjectMapper mapper,
                           Environment env,
                           org.springframework.context.ApplicationContext context,
-                          List<AgentToolProvider> providers) {
+                          List<AgentToolProvider> providers,
+                          McpClientRegistry mcpRegistry) {
         this.props = props;
         this.visionClient = visionClient;
         this.pdfService = pdfService;
@@ -77,6 +80,7 @@ public class ToolkitFactory {
         this.mapper = mapper;
         this.env = env;
         this.context = context;
+        this.mcpRegistry = mcpRegistry;
         // Stable, alphabetical registration order regardless of bean-discovery order.
         List<AgentToolProvider> sorted = new ArrayList<>(providers);
         sorted.sort(Comparator.comparing(AgentToolProvider::name));
@@ -136,6 +140,33 @@ public class ToolkitFactory {
                 continue;
             }
             register(toolkit, provider.createTool(ctx), provider.name(), registered);
+        }
+
+        // MCP servers — shared, long-lived clients from McpClientRegistry (built once at startup).
+        // Registered into this fresh per-task Toolkit as thin McpTool adapters that call back into
+        // the shared wrapper, so there is no per-task connection and no per-task close. Registering
+        // is async (Mono) and triggers the session's lazy initialize, so the first task pays the
+        // handshake; it is block()ed here because build() is a synchronous assembly point. A server
+        // that fails to register (down / bad url) is dropped with a warning so the task still runs.
+        //
+        // All of a server's tools are registered — Toolkit exposes only registerMcpClient(wrapper),
+        // the enable/disable filtering overloads live on McpClientManager, not on Toolkit. Tool
+        // scoping is done where it belongs: pick the toolbox endpoint's own toolset path
+        // (e.g. /mcp/readonly_set), so the endpoint — not this code — decides which tools it serves.
+        //
+        // Gated on includeBuiltins like the framework tools: MCP tools are external (not this
+        // project's own custom tools), and registeredTools() probes with includeBuiltins=false to
+        // list custom tools offline — that probe must not open MCP sessions.
+        if (includeBuiltins) {
+            for (Map.Entry<String, McpClientWrapper> e : mcpRegistry.clients().entrySet()) {
+                try {
+                    toolkit.registerMcpClient(e.getValue()).block();
+                    registered.add("mcp:" + e.getKey());
+                } catch (RuntimeException ex) {
+                    log.warn("mcp client '{}' unavailable for this task; continuing without it: {}",
+                            e.getKey(), rootMessage(ex));
+                }
+            }
         }
 
         log.debug("toolkit assembled enabled={} taskDir={}", registered, base);

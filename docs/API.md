@@ -35,6 +35,9 @@
 | `1002` | 接口不存在（路径无对应处理器，如已下线或拼错的接口；伴随 HTTP 404） | 任意 | 检查请求路径 |
 | `2001` | 任务不存在 | `GET /task/{id}`、`DELETE /task/{id}` | 检查 taskId |
 | `2002` | 任务已是终态，无法取消 | `DELETE /task/{id}` | 无需处理，`message` 会给出当前状态 |
+| `2003` | 定时任务不存在 | `GET /schedule/{id}`、`GET /schedule/{id}/history`、`PUT /schedule/{id}`、`DELETE /schedule/{id}` | 检查 scheduleId |
+| `2004` | 定时任务已是终态，无法取消 | `DELETE /schedule/{id}` | 无需处理，`message` 给出当前状态 |
+| `2005` | 定时任务不是 `active`，无法编辑 | `PUT /schedule/{id}` | 无需处理，`message` 给出当前状态；`firing` 表示扫描器正在提交，等它结束再改 |
 | `3001` | 队列积压超过 `agent.execution.max-queued-tasks`（默认 1000） | `POST /task` | 退避后重试 |
 | `9999` | 服务内部错误（同时 HTTP 500） | 全部 | 告警 + 退避重试 |
 
@@ -458,6 +461,174 @@ UPDATE agent_task SET callback_status='pending'
 
 ---
 
+## 5A. 定时任务
+
+按指定时间触发一个**完整的 agent 任务**（指令 / schema / 技能 / 模型 / metadata / 回调与 `POST /task` 完全同构）。到点后由服务端按原样提交进普通任务队列，**执行、租约、重试、回调全部复用 §2–§4 的链路**，不另起一套执行器。
+
+接口：
+
+```
+POST   /api/v1/agent/schedule           创建定时任务
+GET    /api/v1/agent/schedule           列出最近任务（?limit=50，上限 200）
+GET    /api/v1/agent/schedule/history   触发历史（跨任务，?limit=50，上限 200）
+GET    /api/v1/agent/schedule/{id}      查询单个定时任务
+GET    /api/v1/agent/schedule/{id}/history  某个定时任务的触发历史（?limit=50）
+PUT    /api/v1/agent/schedule/{id}      编辑（仅 active 可编辑：描述 / 触发规则 / 任务内容）
+DELETE /api/v1/agent/schedule/{id}      取消（仅 active 可取消）
+```
+
+### 创建：一次性（triggerType=once）
+
+```bash
+curl -X POST http://localhost:8080/api/v1/agent/schedule \
+  -H 'Content-Type: application/json; charset=utf-8' \
+  -d '{
+    "scheduleId": "report-1231",
+    "triggerType": "once",
+    "fireAt": "2026-12-31T09:30:00",
+    "timezone": "Asia/Shanghai",
+    "instruction": "汇总本周销售数据，输出 JSON",
+    "outputSchema": { "type": "object", "properties": { "total": { "type": "number" } } },
+    "metadata": { "orderId": "A20261231" },
+    "callbackUrl": "http://my-service/hook"
+  }'
+```
+
+### 创建：周期（triggerType=cron）
+
+```json
+{
+  "scheduleId": "daily-0830",
+  "triggerType": "cron",
+  "cron": "0 30 8 * * *",
+  "timezone": "Asia/Shanghai",
+  "instruction": "生成昨日日报"
+}
+```
+
+`cron` 是 Spring 6 位表达式 `秒 分 时 日 月 周`；`fireAt` 是 ISO 本地日期时间 `yyyy-MM-ddTHH:mm:ss`，按 `timezone` 解释。`timezone` 用 IANA 时区名，缺省 `Asia/Shanghai`（`AGENT_SCHEDULE_TIMEZONE`）。
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `scheduleId` | string | 否 | 幂等键，重复创建返回已存在的行。≤ 34 字符，匹配 `[A-Za-z0-9][A-Za-z0-9._+-]{0,31}`（会据此派生 taskId，须留长度）。缺省自动生成 |
+| `triggerType` | string | 是 | `once` 或 `cron` |
+| `fireAt` | string | once 必填 | 触发墙钟时刻，如 `2026-12-31T09:30:00` |
+| `cron` | string | cron 必填 | Spring 6 位 cron 表达式 |
+| `timezone` | string | 否 | IANA 时区，缺省 `Asia/Shanghai` |
+| `instruction` | string | 是 | 与 `POST /task` 同语义 |
+| `outputSchema` / `skills` / `model` / `metadata` / `callbackUrl` | — | 否 | 与 `POST /task` 同语义，到点原样提交 |
+| `description` | string | 否 | 给操作人看的一句话说明，≤ 256 字符。**纯元数据**：只落在 `agent_schedule.description`，不进任务快照、不出现在 `agent_task` 上 |
+
+响应 `data` 是定时任务视图（`requestJson` 不回显，调用方自己持有）：
+
+```json
+{
+  "code": 0,
+  "data": {
+    "scheduleId": "daily-0830",
+    "status": "active",
+    "triggerType": "cron",
+    "description": "每天早上 8:30 生成昨日日报",
+    "cron": "0 30 8 * * *",
+    "timezone": "Asia/Shanghai",
+    "nextFireAt": "2026-12-15T08:30:00",
+    "fireCount": 0,
+    "createdAt": "2026-12-14T14:05:00"
+  }
+}
+```
+
+### 编辑：PUT /api/v1/agent/schedule/{id}
+
+**整条替换**可变部分：`description`、`triggerType`、`fireAt`/`cron`、`timezone` 与任务内容（`instruction` / `outputSchema` / `skills` / `model` / `metadata` / `callbackUrl`）。请求体与创建同构，`scheduleId` 从路径取、不可改（它是幂等键，派生 taskId 靠它）。
+
+```bash
+curl -X PUT http://localhost:8080/api/v1/agent/schedule/daily-0830 \
+  -H 'Content-Type: application/json; charset=utf-8' \
+  -d '{
+    "description": "每天 09:00 生成日报并推给运营群",
+    "triggerType": "cron",
+    "cron": "0 0 9 * * *",
+    "timezone": "Asia/Shanghai",
+    "instruction": "生成昨日日报"
+  }'
+```
+
+- **只有 `active` 可编辑**，其余状态返回 `2005`。`firing` 的行扫描器已按认领前读到的快照在提交，此刻改完这一轮仍用旧内容，所以直接拒绝，避免「改了却没用上」。
+- 校验与创建完全一致（cron 合法性、instruction 非空、schema 等），`next_fire_at` 按新规则**重算**并覆盖，`fire_count` / `last_task_id` / 触发历史**保留不动**。
+- 编辑**不会**补跑：新算出的 `next_fire_at` 若已早于当前时间超过宽限期（`AGENT_SCHEDULE_GRACE`），按正常的「错过不补跑」处理（once 标 `skipped`，cron 直接滚到下一次）。
+- 想让 once 改到新时刻：`fireAt` 必须填未来时间，填过去时间等于让它马上触发。
+
+响应 `data` 是编辑后重读的定时任务视图。
+
+### 状态机
+
+| status | 含义 | 终态 |
+|---|---|---|
+| `active` | 等待到点（含 cron 两次触发之间） | 否 |
+| `firing` | 某实例已认领，正在提交 | 否 |
+| `fired` | once 已成功提交一次 | 是 |
+| `skipped` | once 到点时已过宽限期（停机错过）或快照无效 | 是 |
+| `ended` | cron 表达式已无后续触发时刻 | 是 |
+| `cancelled` | 被 `DELETE` 取消 | 是 |
+
+任务触发成功后，用 `data.lastTaskId` 调 `GET /task/{taskId}` 拿执行结果与调用链；配了 `callbackUrl` 的任务照 §3A 回调。
+
+### 关键行为
+
+- **不补跑**：服务停机期间错过的触发点（比当前时间早超过 `AGENT_SCHEDULE_GRACE`，默认 60 秒）不会补跑——once 标 `skipped`，cron 直接算下一次。调大 grace 可容忍开机时晚到几秒的触发。
+- **多实例安全**：`active → firing` 条件更新保证同一时刻只有一个实例提交；派生的 taskId = `scheduleId + "-" + 触发时刻epochMilli` 是确定性的，重启重提交会被 `POST /task` 的幂等挡住，不会重复执行。
+- **无同步等待**：定时任务强制 `options.sync=false`，提交瞬间返回；结果靠轮询或回调。
+- **崩溃残留**：扫描器死在 `firing` 状态的行，超过 `AGENT_SCHEDULE_STALE_SECONDS`（默认 300）后被回退 `active` 重新提交（幂等保证不重跑）。
+- **队列满**：到点时普通任务队列已满（`code=3001`），本轮推迟、下个扫描周期重试，不丢弃。
+
+### 触发历史
+
+每次**计划触发**留一行，落在 `agent_schedule_fire`。它和定义表上的 `lastTaskId` / `fireCount`（只保留最后一次）不同——这里能追溯每一次触发，**包括没成功的那些**。
+
+```bash
+curl 'http://localhost:8080/api/v1/agent/schedule/daily-0830/history?limit=20'
+curl 'http://localhost:8080/api/v1/agent/schedule/history?limit=50'
+```
+
+`data` 是数组，按计划时刻倒序（跨任务视图按最后结论时刻倒序）：
+
+```json
+{
+  "code": 0,
+  "data": [
+    {
+      "scheduleId": "daily-0830",
+      "dueAt": "2026-12-15T08:30:00",
+      "taskId": "daily-0830-1765758600000",
+      "outcome": "fired",
+      "attempts": 1,
+      "createdAt": "2026-12-15T08:30:01",
+      "updatedAt": "2026-12-15T08:30:01",
+      "taskStatus": "completed",
+      "taskCompletedAt": "2026-12-15T08:31:12",
+      "taskDurationMs": 71000
+    }
+  ]
+}
+```
+
+| 字段 | 说明 |
+|---|---|
+| `dueAt` | 计划触发时刻（墙钟）；派生 taskId 的时间基准 |
+| `outcome` | `fired` 成功提交 / `skipped` 停机错过或快照无效 / `ended` cron 无后续时刻 / `deferred` 队列满待重试 / `failed` 扫描异常 |
+| `attempts` | 同一计划时刻被尝试的次数；队列满重试会累计 |
+| `reason` | 跳过/延迟/失败原因；幂等重提交也会标注 |
+| `taskId` | 实际提交出的任务 id；未提交时为 null |
+| `taskStatus` / `taskCompletedAt` / `taskDurationMs` / `taskErrorMessage` | 实时 JOIN `agent_task` 带出的执行结果，未提交时为 null，不必再单独查 `/task/{taskId}` |
+| `createdAt` / `updatedAt` | 首次尝试 / 最后一次结论时刻 |
+
+`outcome=deferred` 的行会在后续扫描周期被覆盖成 `fired` 或 `skipped`，`attempts` 同步累加——历史保留的是**最终结论**，不是中间每次尝试的独立流水。
+
+配置见 `AGENT_SCHEDULE_ENABLED` / `AGENT_SCHEDULE_SCAN_MS` / `AGENT_SCHEDULE_GRACE` / `AGENT_SCHEDULE_TIMEZONE` / `AGENT_SCHEDULE_STALE_SECONDS` / `AGENT_SCHEDULE_BATCH`。老库升级需依次执行 `db/migration-009-agent-schedule.sql`（定义表）、`db/migration-010-agent-schedule-fire.sql`（触发历史）与 `db/migration-011-agent-schedule-description.sql`（描述列），新装由 `schema.sql` 带上。
+
+---
+
 ## 6. 已注册工具
 
 `GET /tools`
@@ -637,7 +808,9 @@ ips idcard src/3-idcard.jpg | python3 -c "print(__import__('json').loads(__impor
     "workerId": "JTZJ-PC-29336-be6b7e27",
     "model": "qwen",
     "permissionMode": "BYPASS",
-    "structuredMaxTokens": 131072
+    "structuredMaxTokens": 131072,
+    "scheduleEnabled": true,
+    "scheduledActive": 3
   }
 }
 ```
@@ -651,6 +824,8 @@ ips idcard src/3-idcard.jpg | python3 -c "print(__import__('json').loads(__impor
 | `asyncConcurrency` | 本实例异步通道线程数 = 异步并发上限（旧名 `maxConcurrent`） |
 | `syncConcurrency` | 本实例同步通道线程数；`0` = 同步通道关闭 |
 | `workerId` | 实例标识（主机-PID-随机串），用于定位是哪个进程领取了任务 |
+| `scheduleEnabled` | 定时扫描器是否开启（`AGENT_SCHEDULE_ENABLED`） |
+| `scheduledActive` | 全库等待触发的定时任务数（`status=active`，跨实例汇总） |
 
 没有 `status` 字段：`code=0` 且能返回就是健康。该端点不查依赖、不做探活判断。
 
