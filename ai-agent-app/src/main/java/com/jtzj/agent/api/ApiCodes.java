@@ -38,7 +38,7 @@ public final class ApiCodes {
     /** Schedule is already terminal and cannot be cancelled. */
     public static final int SCHEDULE_NOT_CANCELABLE = 2004;
 
-    /** Schedule is not {@code active}, so it cannot be edited (e.g. it is firing right now). */
+    /** Schedule is {@code firing}: the in-flight round owns the snapshot, so an edit is refused. */
     public static final int SCHEDULE_NOT_EDITABLE = 2005;
 
     /** Unhandled server fault. */

@@ -37,7 +37,7 @@
 | `2002` | 任务已是终态，无法取消 | `DELETE /task/{id}` | 无需处理，`message` 会给出当前状态 |
 | `2003` | 定时任务不存在 | `GET /schedule/{id}`、`GET /schedule/{id}/history`、`PUT /schedule/{id}`、`DELETE /schedule/{id}` | 检查 scheduleId |
 | `2004` | 定时任务已是终态，无法取消 | `DELETE /schedule/{id}` | 无需处理，`message` 给出当前状态 |
-| `2005` | 定时任务不是 `active`，无法编辑 | `PUT /schedule/{id}` | 无需处理，`message` 给出当前状态；`firing` 表示扫描器正在提交，等它结束再改 |
+| `2005` | 定时任务正在 `firing`，本轮快照已定，无法编辑 | `PUT /schedule/{id}` | 无需处理，`message` 给出当前状态；等这一轮 `firing` 结束再改 |
 | `3001` | 队列积压超过 `agent.execution.max-queued-tasks`（默认 1000） | `POST /task` | 退避后重试 |
 | `9999` | 服务内部错误（同时 HTTP 500） | 全部 | 告警 + 退避重试 |
 
@@ -554,7 +554,8 @@ curl -X PUT http://localhost:8080/api/v1/agent/schedule/daily-0830 \
   }'
 ```
 
-- **只有 `active` 可编辑**，其余状态返回 `2005`。`firing` 的行扫描器已按认领前读到的快照在提交，此刻改完这一轮仍用旧内容，所以直接拒绝，避免「改了却没用上」。
+- **除 `firing` 外全部可编辑**：保存后可变列整条替换，并把该行 `status` 置回 `active`（清空 `error_message`）、按新规则重算 `next_fire_at`——已触发 / 已跳过 / 已结束 / 已取消的任务改完就重新按新规则触发，`fire_count` / `last_task_id` / 触发历史保留。`firing` 返回 `2005`：那一轮用的是扫描器认领前读到的快照，此刻改完本轮仍跑旧内容，直接拒绝比静默生效诚实。
+- `once` 且 `fireAt` 已是过去时刻时，保存后该行会被扫描器立刻认领并按「错过窗口」标 `skipped`（`agent.schedule.miss-grace-seconds`，默认 60 秒）；要将来触发就把 `fireAt` 改成未来时刻。
 - 校验与创建完全一致（cron 合法性、instruction 非空、schema 等），`next_fire_at` 按新规则**重算**并覆盖，`fire_count` / `last_task_id` / 触发历史**保留不动**。
 - 编辑**不会**补跑：新算出的 `next_fire_at` 若已早于当前时间超过宽限期（`AGENT_SCHEDULE_GRACE`），按正常的「错过不补跑」处理（once 标 `skipped`，cron 直接滚到下一次）。
 - 想让 once 改到新时刻：`fireAt` 必须填未来时间，填过去时间等于让它马上触发。

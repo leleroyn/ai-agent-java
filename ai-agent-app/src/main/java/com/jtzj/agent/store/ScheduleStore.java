@@ -61,11 +61,12 @@ public interface ScheduleStore {
 
     /**
      * Replace the mutable definition of one schedule: description, trigger rule, timezone and the
-     * task payload snapshot. Guarded by {@code status='active'}: a row a scanner has claimed
-     * ({@code firing}) is being submitted from the snapshot it read before the claim, so an edit
-     * landing now would be silently ignored for that fire.
+     * task payload snapshot, and moves the row back to {@code status='active'} so a terminal row
+     * (fired / skipped / ended / cancelled) starts firing again on the new rule. {@code firing} is
+     * the only excluded state: that row is being submitted from the snapshot the scanner read
+     * before the claim, so an edit landing now would be silently ignored for that fire.
      *
-     * @return true when the row was still active and got rewritten
+     * @return true when the row existed, was not firing, and got rewritten
      */
     boolean updateEditable(ScheduleRecord record, LocalDateTime now);
 

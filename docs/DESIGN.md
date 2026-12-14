@@ -137,7 +137,7 @@ ai-agent-java/                         Maven 父工程 (packaging=pom, groupId c
 | 2002 `TASK_NOT_CANCELABLE` | 任务当前状态不可取消 |
 | 2003 `SCHEDULE_NOT_FOUND` | 定时任务不存在 |
 | 2004 `SCHEDULE_NOT_CANCELABLE` | 定时任务已终态，不可取消 |
-| 2005 `SCHEDULE_NOT_EDITABLE` | 定时任务非 active，不可编辑 |
+| 2005 `SCHEDULE_NOT_EDITABLE` | 定时任务正在 `firing`，本轮快照已定，不可编辑 |
 | 3001 `QUEUE_LIMITED` | 队列已满（`max-queued-tasks`） |
 | 9999 `INTERNAL_ERROR` | 未捕获异常 |
 
@@ -156,7 +156,7 @@ ai-agent-java/                         Maven 父工程 (packaging=pom, groupId c
 | GET | `/schedule/{id}` | 查询定时任务状态 |
 | GET | `/schedule/{id}/history` | 某个定时任务的触发历史（`?limit=`） |
 | GET | `/schedule/history` | 跨定时任务触发历史（`?limit=`） |
-| PUT | `/schedule/{id}` | 编辑定时任务（仅 active：描述 / 触发规则 / 任务内容整条替换，见 §7A） |
+| PUT | `/schedule/{id}` | 编辑定时任务（除 `firing` 全可编辑：描述 / 触发规则 / 任务内容整条替换并回到 `active`，见 §7A） |
 | DELETE | `/schedule/{id}` | 取消定时任务（仅 active 可取消） |
 | GET | `/tools` | 列出**自定义工具**（当前 3 个，来自 SPI，不含框架内置） |
 | GET | `/skills` | 列出已安装技能名 |
@@ -232,7 +232,7 @@ ai-agent-java/                         Maven 父工程 (packaging=pom, groupId c
 
 - **表**：`agent_schedule` 存触发规则（`fire_at` 或 `cron_expr` + `timezone`）与完整 `AgentTaskRequest` 快照（`request_json`，HTTP 侧 Jackson 3 序列化）。`next_fire_at` 是两种触发类型统一的扫描键，索引 `(status, next_fire_at)`。`description`（`migration-011`）是给管理后台看的一句话说明，纯元数据：不进 `request_json` 快照、不参与触发计算、不会出现在 `agent_task` 上。老库依次执行 `migration-009` / `migration-011`，新装由 `schema.sql` 带上。
 - **状态机**：`active → firing →`（once）`fired` /（cron 有下次）`active` / `ended`；`active` 也可到 `cancelled`；过期 once 到 `skipped`。终态：`fired`/`skipped`/`ended`/`cancelled`。
-- **编辑（`PUT /schedule/{id}`）**：整条替换可变列（`description` / 触发规则 / `timezone` / `request_json`），校验与创建同一条路径（`prepare`），`next_fire_at` 按新规则重算，`fire_count` / `last_task_id` / 触发历史不动。`scheduleId` 不可改（幂等键，派生 taskId 依赖它）。条件写 `WHERE status='active'`：`firing` 的行扫描器用的是认领前读到的快照，此刻改完本轮仍跑旧内容，直接返回 `2005` 比静默生效更诚实。
+- **编辑（`PUT /schedule/{id}`）**：整条替换可变列（`description` / 触发规则 / `timezone` / `request_json`），校验与创建同一条路径（`prepare`），`next_fire_at` 按新规则重算，`fire_count` / `last_task_id` / 触发历史不动。`scheduleId` 不可改（幂等键，派生 taskId 依赖它）。条件写 `WHERE status <> 'firing'`，并把 `status` 置回 `'active'`、清空 `error_message`：已触发 / 已跳过 / 已结束 / 已取消的改完就重新按新规则触发。只有 `firing` 拒绝——那一轮扫描器用的是认领前读到的快照，此刻改完本轮仍跑旧内容，返回 `2005` 比静默生效更诚实。
 - **单一扫描线程**：daemon `agent-schedule-scanner`，每 `scan-interval-ms`（默认 1s）扫 due 行。多实例靠 `UPDATE … WHERE status='active'` 条件认领（同 §7 的行锁思路），一次只有一个实例拿到该行。
 - **确定性 taskId**（幂等核心）：派生为 `scheduleId + "-" + dueInstant.toEpochMilli(zone)`。`scheduleId` 限长 34 字符，使派生值不超过 taskId 的 64 字符上限。崩溃重启重提交同一个 due 点得到同一个 taskId，`submit()` 的幂等挡住第二次执行。提交前强制 `options.sync=null`（定时任务没有阻塞的 HTTP 调用方）。
 - **不补跑**：`next_fire_at` 早于 `now - miss-grace-seconds`（默认 60s）= 停机错过。once 标 `skipped`，cron 用 `CronExpression.next(now)` 直接算下一次，不追赶历史触发点。

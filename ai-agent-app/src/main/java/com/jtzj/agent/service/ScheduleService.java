@@ -95,7 +95,11 @@ public class ScheduleService {
      * snapshot that the scanner would later refuse to submit.
      *
      * <p>The id is not editable — it is the idempotency key the deterministic taskId is derived
-     * from. Only {@code active} rows are editable (see {@link ScheduleStore#updateEditable}).
+     * from. Every state except {@code firing} is editable and comes back as {@code active}
+     * (see {@link ScheduleStore#updateEditable}) — editing a fired / cancelled row re-arms it.
+     * A {@code once} rule whose {@code fireAt} has already passed is claimed at once and then
+     * marked {@code skipped} by the miss-grace sweep, which is the honest outcome: the caller
+     * asked to fire in the past.
      */
     public Mutation update(String scheduleId, ScheduleRequest request) {
         if (request == null) {

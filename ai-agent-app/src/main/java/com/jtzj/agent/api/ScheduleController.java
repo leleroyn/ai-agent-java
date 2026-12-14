@@ -94,10 +94,11 @@ public class ScheduleController {
     }
 
     /**
-     * Edit an active schedule. Same body shape as creation; {@code scheduleId} comes from the path
-     * and is not editable. Validation is identical to creation, so the next fire uses the new
-     * snapshot. Only {@code active} rows are editable — a row the scanner is submitting right now
-     * ({@code firing}) is already committed to the snapshot it read before the claim.
+     * Edit a schedule. Same body shape as creation; {@code scheduleId} comes from the path and is
+     * not editable. Validation is identical to creation, so the next fire uses the new snapshot,
+     * and the row comes back as {@code active} — editing a fired / skipped / ended / cancelled
+     * schedule re-arms it on the new rule. The one state that refuses an edit is {@code firing}:
+     * that round is already committed to the snapshot the scanner read before the claim.
      */
     @PutMapping("/{scheduleId}")
     public ApiResponse<ScheduleView> update(@PathVariable String scheduleId,
@@ -109,7 +110,7 @@ public class ScheduleController {
         ScheduleService.Mutation mutation = service.update(scheduleId, request);
         if (!mutation.changed()) {
             return ApiResponse.error(ApiCodes.SCHEDULE_NOT_EDITABLE,
-                    "only an active schedule can be edited, current status="
+                    "a firing schedule is being submitted and cannot be edited, current status="
                             + existing.get().getStatus().wire());
         }
         return ApiResponse.ok(ScheduleView.of(mutation.current()));

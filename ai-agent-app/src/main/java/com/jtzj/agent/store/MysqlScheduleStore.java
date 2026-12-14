@@ -186,8 +186,9 @@ public class MysqlScheduleStore implements ScheduleStore {
         String sql = """
                 UPDATE agent_schedule
                    SET description = ?, trigger_type = ?, fire_at = ?, cron_expr = ?, timezone = ?,
-                       next_fire_at = ?, request_json = ?, updated_at = ?
-                 WHERE schedule_id = ? AND status = 'active'
+                       next_fire_at = ?, request_json = ?, status = 'active',
+                       error_message = NULL, updated_at = ?
+                 WHERE schedule_id = ? AND status <> 'firing'
                 """;
         return retryOnContention("edit schedule " + r.getScheduleId(), () ->
                 jdbc.update(sql,
